@@ -66,3 +66,92 @@
 3. Инструкция, как запускать Trino-скрипты для проверки лабораторной работы.
 4. Код Trino трансформации данных из исходной модели в снежинку/звезду в ClickHouse.
 5. Код Trino трансформации данных из снежинки/звезды в отчеты в ClickHouse.
+
+---
+
+## Решение
+
+PostgreSQL 16 (5 000 строк) + ClickHouse 25.3 (другие 5 000) → **Trino 477** →
+звезда и шесть отдельных витрин в ClickHouse. Все аналитические преобразования выполняются
+SQL-запросами Trino; Python только загружает исходные CSV и последовательно запускает SQL.
+В каталогах отключён aggregation pushdown, поэтому расчёты выполняет Trino.
+
+### Запуск
+
+Нужны Docker с Compose v2 и около 4 ГБ свободной памяти. Из этой папки:
+
+```bash
+make run    # поднять стенд, загрузить 5000+5000 строк, выполнить Trino SQL
+make check  # независимо проверить все атрибуты звезды и все поля шести витрин
+make down   # остановить, сохранив тома
+```
+
+Первый запуск скачивает образы и Python-зависимости. `make run` повторяется безопасно:
+перезагружает raw-источники и пересоздаёт выходные таблицы, не накапливая дубликаты.
+Во время перезагрузки выходные таблицы временно недоступны; параллельные ETL не поддерживаются.
+Для полного удаления только данных этой лабораторной: `docker compose down -v`.
+
+Trino UI: [localhost:8082](http://localhost:8082), имя пользователя `lab`.
+PostgreSQL: `localhost:5435`, БД/логин/пароль `lab`.
+ClickHouse HTTP: `localhost:8124`, логин/пароль `lab`.
+
+### Источники и модель
+
+Порядок файлов числовой, не лексикографический:
+
+- `MOCK_DATA.csv` и `(1)`…`(4)` → `clickhouse.raw.mock_data`, source_id 1…5000.
+- `(5)`…`(9)` → `postgresql.public.mock_data`, source_id 5001…10000.
+
+`source_id = номер_файла * 1000 + id`; локальные id 1…1000 из разных CSV не смешиваются.
+Даты приводятся к ISO, денежные строки — к точным DECIMAL, пустые поля — к NULL.
+`sql/01_star.sql` объединяет каталоги через UNION ALL в `clickhouse.dwh.source_sales`,
+очищает тексты и строит `dim_customer`, `dim_seller`, `dim_product`, `dim_store`,
+`dim_supplier`, `dim_date`, `fact_sales`. Факт — одна исходная продажа, PK по смыслу `sale_id`.
+Снимки первых пяти измерений используют тот же сквозной ключ; календарь общий по датам.
+`dwh.sales_enriched` — вспомогательная таблица обратного соединения звезды для витрин.
+
+ClickHouse MergeTree не обеспечивает FK и уникальность: это явно проверяет `make check`.
+У одинаковых названий товаров в синтетическом наборе разные атрибуты, поэтому сохраняются
+снимки товаров; продуктовые отчёты агрегируются по `(product_name, product_category)`.
+Выручка берётся из `sale_total_price`, не пересчитывается как цена × количество.
+
+### Витрины analytics
+
+`sql/reports/*.sql` — запрос каждой из шести таблиц. `scripts/run.py` выполняет CREATE TABLE AS
+через Trino, без выполнения этих расчётов в Python или прямом ClickHouse SQL.
+
+| Таблица | Содержание |
+|---|---|
+| report_products | количество, выручка, средний рейтинг и отзывы, выручка категории, sales_rank |
+| report_customers | выручка, средний чек, число клиентов в стране, revenue_rank |
+| report_time | месяц/год, выручка, средний заказ, предыдущий месяц и изменение выручки |
+| report_stores | выручка, средний чек, выручка города и страны, revenue_rank |
+| report_suppliers | выручка, средняя цена товара, выручка страны, revenue_rank |
+| report_quality | средний/min/max рейтинг, отзывы, корреляция рейтинга и проданного количества, ранги |
+
+Корреляция считается по снимкам продаж внутри группы продукта и категории.
+Сумма отзывов — сумма значений снимков. Годовая/категорийная выручка повторяется в строках
+соответствующей группы, повторно суммировать её нельзя. Первый предыдущий месяц — NULL.
+
+Прямые проверки через ClickHouse:
+
+```bash
+docker compose exec clickhouse clickhouse-client --user lab --password lab --query \
+  'SELECT * FROM analytics.report_products WHERE sales_rank <= 10 ORDER BY sales_rank'
+docker compose exec clickhouse clickhouse-client --user lab --password lab --query \
+  'SELECT * FROM analytics.report_stores WHERE revenue_rank <= 5 ORDER BY revenue_rank'
+docker compose exec clickhouse clickhouse-client --user lab --password lab --query \
+  'SELECT year,month,revenue,revenue_change_pct FROM analytics.report_time ORDER BY year,month'
+```
+
+### Проверка
+
+`scripts/check.py` проверяет отдельно 5000 строк в каждом источнике и диапазоны глобальных ключей,
+затем обратное соединение звезды и все сохранённые атрибуты относительно CSV.
+Итого: 10 000 уникальных продаж, 54 623 единицы, выручка 2 529 852.12.
+Затем во временные таблицы PostgreSQL загружаются все CSV **только для независимой проверки**:
+каждое поле каждой строки всех шести витрин сравнивается с отдельным расчётом PostgreSQL.
+Рабочий источник PostgreSQL остаётся на 5 000 строках. Допуск дробных значений — 0.000001.
+Любая ошибка даёт ненулевой код.
+
+[Документация ClickHouse connector и CTAS](https://trino.io/docs/current/connector/clickhouse.html).
